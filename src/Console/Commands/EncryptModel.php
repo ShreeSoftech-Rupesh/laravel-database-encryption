@@ -1,17 +1,11 @@
 <?php
 
-/**
- * src/Commands/EncryptModel.php.
- *
- */
-
 namespace ShreeSoftech\DBEncryption\Console\Commands;
 
 use Illuminate\Console\Command;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Support\Facades\Schema;
-use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
 
 class EncryptModel extends Command
 {
@@ -20,94 +14,171 @@ class EncryptModel extends Command
      *
      * @var string
      */
-    protected $signature = 'encryptable:encryptModel {model}';
+    protected $signature = 'encryptable:encryptModel
+        {model : The fully qualified Eloquent model class name}
+        {--chunk=100 : Number of records to process per chunk}
+        {--connection= : Database connection (defaults to the model\'s connection)}
+        {--dry-run : Preview how many records would be encrypted without modifying data}
+        {--without-flag : Do not create or rely on the "encrypted" tracking column}';
 
     /**
      * The console command description.
      *
      * @var string
      */
-    protected $description = 'Encrypt models rows';
-
-    private $attributes = [];
-    private $model;
+    protected $description = 'Encrypt existing unencrypted rows for an Eloquent model';
 
     /**
-     * Execute the console command.
-     *
-     * @return mixed
-     * @throws \Exception
+     * @var array<int, string>
      */
-    public function handle()
+    private array $attributes = [];
+
+    private Model $model;
+
+    public function handle(): int
     {
-        $class = $this->argument('model');
-        $this->model = $this->guardClass($class);
+        try {
+            $this->model = $this->guardClass((string) $this->argument('model'));
+        } catch (InvalidArgumentException $e) {
+            $this->error($e->getMessage());
+
+            return self::FAILURE;
+        }
+
         $this->attributes = $this->model->getEncryptableAttributes();
+        if ($this->attributes === []) {
+            $this->warn('No encryptable attributes found on this model.');
+
+            return self::SUCCESS;
+        }
+
+        $connection = $this->model->getConnection();
+        $schema = $connection->getSchemaBuilder();
         $table = $this->model->getTable();
-        $pk_id = $this->model->getKeyName();
-        $total = $this->model->where('encrypted', 0)->count();
+        $pkId = $this->model->getKeyName();
+        $chunkSize = max(1, (int) $this->option('chunk'));
+        $dryRun = (bool) $this->option('dry-run');
+        $withoutFlag = (bool) $this->option('without-flag');
+
+        if (!$withoutFlag && !$dryRun) {
+            $this->validateHasEncryptedColumn($this->model);
+        }
+
+        $previousState = $this->model::$enableEncryption;
         $this->model::$enableEncryption = false;
 
-        if ($total > 0) {
-            $this->comment($total . ' records will be encrypted');
+        try {
+            $query = $this->model->newQuery();
+            if (!$withoutFlag && $schema->hasColumn($table, 'encrypted')) {
+                $query->where('encrypted', 0);
+            }
+
+            $total = $query->count();
+
+            if ($total === 0) {
+                $this->info('No records require encryption.');
+
+                return self::SUCCESS;
+            }
+
+            if ($dryRun) {
+                $this->info("Dry run: {$total} record(s) would be encrypted.");
+
+                return self::SUCCESS;
+            }
+
+            $this->comment("{$total} record(s) will be encrypted");
             $bar = $this->output->createProgressBar($total);
             $bar->setFormat('%current%/%max% [%bar%] %percent:3s%% %elapsed:6s%/%estimated:-6s% %memory:6s%');
 
-            $records =  $this->model->orderBy($pk_id, 'asc')->where('encrypted', 0)
-                ->chunkById(100, function ($records) use ($table, $bar, $pk_id) {
-                    foreach ($records as $record) {
-                        $record->timestamps = false;
-                        $attributes = $this->getEncryptedAttributes($record);
+            $processed = 0;
 
-                        $update_id =  "{$record->{$pk_id}}";
-                        DB::table($table)->where($pk_id, $update_id)->update($attributes);
+            (clone $query)->orderBy($pkId, 'asc')
+                ->chunkById($chunkSize, function ($records) use ($connection, $table, $bar, $pkId, $withoutFlag, &$processed): void {
+                    foreach ($records as $record) {
+                        $attributes = $this->getEncryptedAttributes($record, !$withoutFlag);
+
+                        if ($attributes !== []) {
+                            $connection->table($table)->where($pkId, $record->{$pkId})->update($attributes);
+                            $processed++;
+                        }
+
                         $bar->advance();
-                        $record = null;
-                        $attributes = null;
                     }
-                });
+                }, $pkId);
 
             $bar->finish();
-        }
+            $this->newLine();
+            $this->info("Finished encryption ({$processed} record(s) updated).");
 
-        $this->comment('Finished encryption');
-    }
-
-    private function getEncryptedAttributes($record)
-    {
-        $encryptedFields = ['encrypted' => 1];
-
-        foreach ($this->attributes as $attribute) {
-            $raw = $record->getOriginal($attribute);
-            // if (!str_contains($raw, $record->encrypter()->getPrefix())) {
-            $encryptedFields[$attribute] = $this->model->encryptAttribute($raw);
-            // }
-        }
-        return $encryptedFields;
-    }
-
-    private function validateHasEncryptedColumn($model)
-    {
-        $table = $model->getTable();
-        if (! Schema::hasColumn($table, 'encrypted')) {
-            $this->comment('Creating encrypted column');
-            Schema::table($table, function (Blueprint $table) {
-                $table->tinyInteger('encrypted')->default(0);
-            });
+            return self::SUCCESS;
+        } finally {
+            $this->model::$enableEncryption = $previousState;
         }
     }
 
     /**
-     * @param $class
-     * @return Model
-     * @throws \Exception
+     * @return array<string, mixed>
      */
-    public function guardClass($class)
+    private function getEncryptedAttributes(Model $record, bool $withFlag): array
     {
-        if (!class_exists($class))
-            throw new \Exception("Class {$class} does not exists");
+        $encryptedFields = $withFlag ? ['encrypted' => 1] : [];
+
+        foreach ($this->attributes as $attribute) {
+            $raw = $record->getRawOriginal($attribute);
+
+            if ($raw === null || $raw === '') {
+                continue;
+            }
+
+            // Rows written by Eloquent before the flag was maintained are already ciphertext:
+            // keep their plaintext so they are never double-encrypted (and v2 fills `_bidx`).
+            $plain = $this->model->plaintextOf($raw);
+
+            if (!$withFlag && $plain !== $raw) {
+                continue;
+            }
+
+            $encryptedFields += $this->model->encryptedColumns($attribute, $plain);
+        }
+
+        return $encryptedFields;
+    }
+
+    private function validateHasEncryptedColumn(Model $model): void
+    {
+        $table = $model->getTable();
+        $schema = $model->getConnection()->getSchemaBuilder();
+
+        if (!$schema->hasColumn($table, 'encrypted')) {
+            $this->comment('Creating encrypted column');
+            $schema->table($table, function (Blueprint $table): void {
+                $table->tinyInteger('encrypted')->default(0);
+            });
+            $model::flushEncryptedFlagCache();
+        }
+    }
+
+    public function guardClass(string $class): Model
+    {
+        if (!class_exists($class)) {
+            throw new InvalidArgumentException("Class {$class} does not exist.");
+        }
+
         $model = new $class();
-        $this->validateHasEncryptedColumn($model);
+
+        if (!$model instanceof Model) {
+            throw new InvalidArgumentException("Class {$class} must extend Illuminate\\Database\\Eloquent\\Model.");
+        }
+
+        if (!method_exists($model, 'getEncryptableAttributes')) {
+            throw new InvalidArgumentException("Class {$class} must use the EncryptedAttribute trait.");
+        }
+
+        if ($connection = $this->option('connection')) {
+            $model->setConnection((string) $connection);
+        }
+
         return $model;
     }
 }

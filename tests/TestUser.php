@@ -2,11 +2,10 @@
 
 namespace ShreeSoftech\DBEncryption\Tests;
 
-use Illuminate\Database\Eloquent\Model;
-use ESolution\DBEncryption\Traits\EncryptedAttribute;
-use ESolution\DBEncryption\Tests\Database\Factories\TestUserFactory;
-
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use ShreeSoftech\DBEncryption\Tests\Database\Factories\TestUserFactory;
+use ShreeSoftech\DBEncryption\Traits\EncryptedAttribute;
 
 class TestUser extends Model
 {
@@ -14,10 +13,10 @@ class TestUser extends Model
     use EncryptedAttribute;
 
     protected $fillable = ['email', 'name', 'password'];
-    protected $encryptable = ['email', 'name'];
-    protected $camelcase = ['name'];
 
-    protected static function newFactory()
+    protected $encryptable = ['email', 'name'];
+
+    protected static function newFactory(): TestUserFactory
     {
         return TestUserFactory::new();
     }

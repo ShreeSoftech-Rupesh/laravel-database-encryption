@@ -1,201 +1,358 @@
 <?php
 
-namespace ShreeSoftech\DBEncryption\Tests;
+namespace ShreeSoftech\DBEncryption\Tests\Unit;
 
-use Illuminate\Support\Facades\DB;
+use Illuminate\Database\Connection;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
+use InvalidArgumentException;
+use PHPUnit\Framework\Attributes\Test;
+use RuntimeException;
+use ShreeSoftech\DBEncryption\Encrypter;
+use ShreeSoftech\DBEncryption\Rules\ExistsEncrypted;
+use ShreeSoftech\DBEncryption\Rules\UniqueEncrypted;
+use ShreeSoftech\DBEncryption\Support\EncryptedQuery;
+use ShreeSoftech\DBEncryption\Tests\TestCase;
+use ShreeSoftech\DBEncryption\Tests\TestCastUser;
+use ShreeSoftech\DBEncryption\Tests\TestUser;
 
 class EncryptedTest extends TestCase
 {
-
     use RefreshDatabase;
 
-    /**
-     * @test
-     */
-    public function it_test_if_encryption_decoding_is_working()
+    #[Test]
+    public function it_encrypts_and_decrypts_model_attributes(): void
     {
-        $name = 'Jhon';
-        $email = 'foo@bar.com';
+        $user = $this->createUser('John', 'foo@bar.com');
 
-        $user = $this->createUser($name, $email);
+        $this->assertEquals('foo@bar.com', $user->email);
+        $this->assertEquals('John', $user->name);
 
-        $this->assertEquals($user->email, $email);
-        $this->assertEquals($user->name, $name);
+        $raw = DB::table('test_users')->first();
+        $this->assertEquals(Encrypter::encrypt('foo@bar.com'), $raw->email);
+        $this->assertEquals(Encrypter::encrypt('John'), $raw->name);
+
+        $array = $user->toArray();
+        $this->assertEquals('foo@bar.com', $array['email']);
+        $this->assertEquals('John', $array['name']);
     }
 
-    /**
-     * @test
-     */
-    public function it_test_if_encryption_encoding_is_working()
+    #[Test]
+    public function it_supports_mass_assignment_in_constructor(): void
     {
-        $name = 'Jhon';
-        $email = 'foo@bar.com';
-        $user = $this->createUser($name, $email);
+        $user = new TestUser(['name' => 'Constructor User', 'email' => 'ctor@example.com', 'password' => 'secret']);
 
-        $userRaw = DB::table('test_users')->select('*')->first();
-
-        $this->assertEquals($userRaw->email, $user->encryptAttribute($email));
-        $this->assertEquals($userRaw->name, $user->encryptAttribute($name));
+        $this->assertEquals('Constructor User', $user->name);
+        $this->assertEquals('ctor@example.com', $user->email);
+        $this->assertEquals(Encrypter::encrypt('ctor@example.com'), $user->getAttributes()['email']);
     }
 
-
-    /**
-     * @test
-     */
-    public function it_test_that_encrypt_model_commands_encrypt_existing_records()
+    #[Test]
+    public function it_does_not_encrypt_empty_or_null_values_but_encrypts_zero(): void
     {
-        TestUser::$enableEncryption = false;
+        $user = $this->createUser(null, 'zero@example.com');
+        $raw = DB::table('test_users')->first();
 
-        $user = $this->createUser();
+        $this->assertNull($raw->name);
+        $this->assertNull($user->name);
 
-        $this->artisan('encryptable:encryptModel', ['model' => TestUser::class]);
-        $raw = DB::table('test_users')->select('*')->first();
+        $user->update(['name' => '0']);
+        $rawUpdated = DB::table('test_users')->first();
 
-        $this->assertEquals($raw->email, $user->encryptAttribute($user->email));
-        $this->assertEquals($raw->name, $user->encryptAttribute($user->name));
-
-        TestUser::$enableEncryption = true;
+        $this->assertEquals(Encrypter::encrypt('0'), $rawUpdated->name);
+        $this->assertEquals('0', $user->fresh()->name);
     }
 
-
-    /**
-     * @test
-     */
-    public function it_test_that_where_in_query_builder_is_working()
+    #[Test]
+    public function it_supports_without_encryption_helper(): void
     {
-        $email = 'example@email.com';
-        $this->createUser('Jhon Doe', $email);
+        $user = TestUser::withoutEncryption(fn () => $this->createUser('Plain Name', 'plain@example.com'));
 
-        $user = TestUser::whereEncrypted('email', '=', $email)->first();
-
-        $this->assertNotNull($user);
+        $raw = DB::table('test_users')->where('id', $user->id)->first();
+        $this->assertEquals('Plain Name', $raw->name);
+        $this->assertEquals('plain@example.com', $raw->email);
+        $this->assertNull(TestUser::$enableEncryption);
     }
 
-    /**
-     * @test
-     */
-    public function it_assert_that_where_does_not_retrieve_a_user_with_incorrect_email()
+    #[Test]
+    public function it_supports_eloquent_attribute_cast_without_double_encryption(): void
     {
-        $this->createUser();
+        $user = TestCastUser::create([
+            'name' => 'Cast User',
+            'email' => 'cast@example.com',
+            'password' => 'secret',
+        ]);
 
-        $user = TestUser::whereEncrypted('email', '=', 'non_existing@email.com')->first();
+        $raw = DB::table('test_users')->where('id', $user->id)->first();
 
-        $this->assertNull($user);
+        $this->assertEquals(Encrypter::encrypt('Cast User'), $raw->name);
+        $this->assertEquals(Encrypter::encrypt('cast@example.com'), $raw->email);
+        $this->assertEquals('Cast User', $user->fresh()->name);
+        $this->assertEquals('cast@example.com', $user->fresh()->email);
+        $this->assertEquals('cast@example.com', $user->fresh()->toArray()['email']);
+        $this->assertEquals(['email', 'name'], $user->getEncryptableAttributes());
     }
 
-
-    /**
-     * @test
-     */
-    public function it_test_that_validation_rule_exists_when_record_exists_is_working()
+    #[Test]
+    public function it_supports_where_and_or_where_encrypted_queries(): void
     {
-        $email = 'example@email.com';
+        $this->createUser('John Doe', 'john@doe.com');
+        $this->createUser('Jane Smith', 'jane@smith.com');
 
-        $this->createUser('Jhon Doe', $email);
+        $this->assertNotNull(TestUser::whereEncrypted('email', '=', 'john@doe.com')->first());
+        $this->assertNotNull(TestUser::whereEncrypted('email', 'JoHn@DoE.cOm')->first());
+        $this->assertNull(TestUser::whereEncrypted('email', 'missing@doe.com')->first());
 
-        $validator = validator(compact('email'), ['email' => 'exists_encrypted:test_users,email']);
+        $results = TestUser::whereEncrypted('email', 'john@doe.com')
+            ->orWhereEncrypted('email', 'jane@smith.com')
+            ->get();
+        $this->assertCount(2, $results);
 
-        $this->assertFalse($validator->fails());
+        $notJohn = TestUser::whereEncrypted('email', '!=', 'john@doe.com')->get();
+        $this->assertCount(1, $notJohn);
+        $this->assertEquals('jane@smith.com', $notJohn->first()->email);
     }
 
-    /**
-     * @test
-     */
-    public function it_test_that_validation_rule_exists_when_record_does_not_exists_is_working()
+    #[Test]
+    public function it_handles_single_quotes_in_encrypted_queries_and_validators(): void
     {
-        $this->createUser();
-
-        $validator = validator(
-            ['email' => 'non_existing@email.com'],
-            ['email' => 'exists_encrypted:test_users,email']
-        );
-
-        $this->assertTrue($validator->fails());
-    }
-
-
-    /**
-     * @test
-     */
-    public function it_test_that_validation_rule_unique_when_record_exists_is_working()
-    {
-        $email = 'example@email.com';
-
-        $this->createUser('Jhon Doe', $email);
-
-        $validator = validator(compact('email'), ['email' => 'unique_encrypted:test_users,email']);
-
-        $this->assertTrue($validator->fails());
-    }
-
-    /**
-     * @test
-     */
-    public function it_test_that_validation_rule_unique_when_record_does_not_exists_is_working()
-    {
-        $this->createUser();
-
-        $validator = validator(
-            ['email' => 'non_existing@email.com'],
-            ['email' => 'unique_encrypted:test_users,email']
-        );
-
-        $this->assertFalse($validator->fails());
-    }
-
-    /**
-     * @test
-     */
-    public function it_tests_that_empty_values_are_not_encrypted()
-    {
-        $user = $this->createUser(null, 'example@email.com');
-        $raw = DB::table('test_users')->select('*')->first();
-
-        $this->assertEmpty($raw->name);
-        $this->assertEmpty($user->name);
-    }
-
-
-    /**
-     * @test
-     */
-    public function it_test_that_decrypt_command_is_working()
-    {
-        TestUser::$enableEncryption = false;
-
-        $user = $this->createUser();
-
-        $this->artisan('encryptable:encryptModel', ['model' => TestUser::class]);
-        $this->artisan('encryptable:decryptModel', ['model' => TestUser::class]);
-        $raw = DB::table('test_users')->select('*')->first();
-
-
-        $this->assertEquals($user->email, $raw->email);
-        $this->assertEquals($user->name, $raw->name);
-
-        TestUser::$enableEncryption = true;
-    }
-
-    /**
-     * @test
-     */
-    public function it_test_that_where_query_is_working_with_non_lowercase_values()
-    {
-        $this->createUser();
-        $this->assertNotNull(TestUser::whereEncrypted('email', '=', 'JhOn@DoE.cOm')->first());
-    }
-
-    /**
-     * @test
-     */
-    public function it_test_that_whereencrypted_can_handle_single_quote()
-    {
-        $email = "JhOn@DoE.cOm'";
-        $name = "Single's";
+        $email = "o'reilly@example.com";
+        $name = "Single's Quote";
         $this->createUser($name, $email);
-        $query = TestUser::whereEncrypted('email', $email)->orWhereEncrypted('name', $name)->first();
 
-        $this->assertNotNull($query);
+        $found = TestUser::whereEncrypted('email', $email)
+            ->orWhereEncrypted('name', $name)
+            ->first();
+
+        $this->assertNotNull($found);
+        $this->assertFalse(Validator::make(['email' => $email], ['email' => 'exists_encrypted:test_users,email'])->fails());
+        $this->assertTrue(Validator::make(['email' => $email], ['email' => 'unique_encrypted:test_users,email'])->fails());
+    }
+
+    #[Test]
+    public function it_supports_where_encrypted_all_any_in_not_in_like_and_order_by(): void
+    {
+        $this->createUser('Alice', 'alice@example.com', 'p1');
+        $this->createUser('Bob', 'bob@example.com', 'p1');
+        $this->createUser('Charlie', 'charlie@other.com', 'p2');
+        $this->createUser('alice@match.com', 'alice@match.com', 'p2');
+
+        $allMatch = TestUser::whereEncryptedAll(['name', 'email'], 'alice@match.com')->get();
+        $this->assertCount(1, $allMatch);
+
+        // Verify proper grouping precedence for whereEncryptedAny combined with standard where
+        $anyGrouped = TestUser::where('password', 'p1')
+            ->whereEncryptedAny(['name', 'email'], 'like', '%bob%')
+            ->get();
+        $this->assertCount(1, $anyGrouped);
+        $this->assertEquals('Bob', $anyGrouped->first()->name);
+
+        $in = TestUser::whereEncryptedIn('name', ['alice', 'charlie'])->get();
+        $this->assertCount(2, $in);
+
+        $notIn = TestUser::whereEncryptedNotIn('name', ['alice', 'charlie', 'alice@match.com'])->get();
+        $this->assertCount(1, $notIn);
+        $this->assertEquals('Bob', $notIn->first()->name);
+
+        $emptyIn = TestUser::whereEncryptedIn('name', [])->get();
+        $this->assertCount(0, $emptyIn);
+
+        $liked = TestUser::whereEncryptedLike('email', '%@example.com')->get();
+        $this->assertCount(2, $liked);
+
+        $orderedAsc = TestUser::orderByEncrypted('name', 'asc')->pluck('name')->all();
+        $this->assertEquals(['Alice', 'alice@match.com', 'Bob', 'Charlie'], $orderedAsc);
+
+        $orderedDesc = TestUser::orderByEncrypted('name', 'desc')->pluck('name')->all();
+        $this->assertEquals(['Charlie', 'Bob', 'alice@match.com', 'Alice'], $orderedDesc);
+
+        $this->assertEquals('Bob', TestUser::whereEncrypted('email', 'bob@example.com')->value('name'));
+        $pluckedMap = TestUser::whereEncrypted('name', 'Bob')->pluck('email', 'name')->all();
+        $this->assertEquals(['Bob' => 'bob@example.com'], $pluckedMap);
+    }
+
+    #[Test]
+    public function it_generates_safe_parameterized_sql_for_mysql_and_pgsql(): void
+    {
+        $mysql = \Mockery::mock(Connection::class);
+        $mysql->shouldReceive('getDriverName')->andReturn('mysql');
+
+        $mysqlClause = EncryptedQuery::comparisonClause('users.email', '=', "a'b@c.com", $mysql);
+        $this->assertSame(
+            "LOWER(CONVERT(AES_DECRYPT(FROM_BASE64(`users`.`email`), ?) USING utf8mb4)) = LOWER(?)",
+            $mysqlClause['sql']
+        );
+        $this->assertSame([Encrypter::getKey(), "a'b@c.com"], $mysqlClause['bindings']);
+
+        $pgsql = \Mockery::mock(Connection::class);
+        $pgsql->shouldReceive('getDriverName')->andReturn('pgsql');
+
+        $pgsqlClause = EncryptedQuery::comparisonClause('email', 'like', '%foo%', $pgsql);
+        $this->assertSame(
+            "convert_from(decrypt(decode(\"email\", 'base64'), convert_to(?, 'UTF8'), 'aes-ecb/pad:pkcs'), 'UTF8') ILIKE ?",
+            $pgsqlClause['sql']
+        );
+        $this->assertSame([Encrypter::getKey(), '%foo%'], $pgsqlClause['bindings']);
+    }
+
+    #[Test]
+    public function it_rejects_invalid_column_operator_and_direction(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        EncryptedQuery::validateColumn('email); DROP TABLE users; --');
+    }
+
+    #[Test]
+    public function it_rejects_invalid_operator(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        EncryptedQuery::validateOperator('= 1 OR 1=1 --');
+    }
+
+    #[Test]
+    public function it_rejects_invalid_direction(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        EncryptedQuery::validateDirection('asc; DROP TABLE users');
+    }
+
+    #[Test]
+    public function it_validates_string_and_fluent_unique_and_exists_rules(): void
+    {
+        $user = $this->createUser('John Doe', 'john@example.com', 'active');
+        $this->createUser('Jane Doe', 'jane@example.com', 'inactive');
+
+        // String rules
+        $this->assertTrue(Validator::make(['email' => 'john@example.com'], ['email' => 'unique_encrypted:test_users,email'])->fails());
+        $this->assertFalse(Validator::make(['email' => 'john@example.com'], ['email' => "unique_encrypted:test_users,email,{$user->id}"])->fails());
+        $this->assertFalse(Validator::make(['email' => 'new@example.com'], ['email' => 'unique_encrypted:test_users,email'])->fails());
+
+        $this->assertFalse(Validator::make(['email' => 'john@example.com'], ['email' => 'exists_encrypted:test_users,email'])->fails());
+        $this->assertTrue(Validator::make(['email' => 'missing@example.com'], ['email' => 'exists_encrypted:test_users,email'])->fails());
+        $this->assertFalse(Validator::make(['email' => 'john@example.com'], ['email' => 'exists_encrypted:test_users,email,password,active'])->fails());
+        $this->assertTrue(Validator::make(['email' => 'john@example.com'], ['email' => 'exists_encrypted:test_users,email,password,inactive'])->fails());
+
+        // Fluent Rule classes & macros
+        $this->assertFalse(Validator::make(
+            ['email' => 'john@example.com'],
+            ['email' => [UniqueEncrypted::make('test_users', 'email')->ignore($user)]]
+        )->fails());
+
+        $this->assertTrue(Validator::make(
+            ['email' => 'john@example.com'],
+            ['email' => [Rule::uniqueEncrypted('test_users', 'email')->where('password', 'active')]]
+        )->fails());
+
+        $this->assertFalse(Validator::make(
+            ['email' => 'john@example.com'],
+            ['email' => [Rule::existsEncrypted('test_users', 'email')->where('password', 'active')]]
+        )->fails());
+
+        $this->assertTrue(Validator::make(
+            ['email' => 'john@example.com'],
+            ['email' => [ExistsEncrypted::make('test_users', 'email')->whereNot('password', 'active')]]
+        )->fails());
+    }
+
+    #[Test]
+    public function it_supports_key_rotation_with_previous_keys_and_command(): void
+    {
+        $oldKey = 'base64:oldKeyForTestingPurposes1234567890abcdef=';
+        $newKey = 'base64:newKeyForTestingPurposes1234567890abcdef=';
+
+        config()->set('database-encryption.encrypt_key', $oldKey);
+        config()->set('database-encryption.previous_keys', []);
+        $user = $this->createUser('Rotate Me', 'rotate@example.com');
+
+        // Rotate config to new key while keeping old key in app.previous_keys (Laravel 11+ style)
+        config()->set('database-encryption.encrypt_key', $newKey);
+        config()->set('app.previous_keys', [$oldKey]);
+
+        // Transparently decrypts using previous key
+        $loaded = $user->fresh();
+        $this->assertEquals('Rotate Me', $loaded->name);
+        $this->assertEquals('rotate@example.com', $loaded->email);
+        $this->assertTrue(Encrypter::isEncrypted(DB::table('test_users')->first()->email));
+
+        // Dry run does not mutate stored ciphertext
+        $ciphertextBefore = DB::table('test_users')->first()->email;
+        $this->artisan('encryptable:rotateKey', ['model' => TestUser::class, '--dry-run' => true])
+            ->assertSuccessful();
+        $this->assertEquals($ciphertextBefore, DB::table('test_users')->first()->email);
+
+        // Actual rotation re-encrypts with new key
+        $this->artisan('encryptable:rotateKey', ['model' => TestUser::class, '--chunk' => 1])
+            ->assertSuccessful();
+
+        $ciphertextAfter = DB::table('test_users')->first()->email;
+        $this->assertNotEquals($ciphertextBefore, $ciphertextAfter);
+
+        // Readable even after removing previous_keys
+        config()->set('app.previous_keys', []);
+        $this->assertEquals('rotate@example.com', $user->fresh()->email);
+    }
+
+    #[Test]
+    public function it_supports_encrypt_and_decrypt_model_commands_with_options(): void
+    {
+        $user = TestUser::withoutEncryption(fn () => $this->createUser('Plain User', 'plain@example.com'));
+
+        // Dry run leaves data untouched
+        $this->artisan('encryptable:encryptModel', [
+            'model' => TestUser::class,
+            '--dry-run' => true,
+            '--without-flag' => true,
+        ])->assertSuccessful();
+        $this->assertEquals('plain@example.com', DB::table('test_users')->first()->email);
+
+        // Encrypt using flag column (legacy compatible)
+        $this->artisan('encryptable:encryptModel', ['model' => TestUser::class, '--chunk' => 1])
+            ->assertSuccessful();
+
+        $rawEncrypted = DB::table('test_users')->first();
+        $this->assertEquals(Encrypter::encrypt('plain@example.com'), $rawEncrypted->email);
+        $this->assertEquals(Encrypter::encrypt('Plain User'), $rawEncrypted->name);
+        $this->assertEquals(1, $rawEncrypted->encrypted);
+
+        // Decrypt back
+        $this->artisan('encryptable:decryptModel', ['model' => TestUser::class])
+            ->assertSuccessful();
+
+        $rawDecrypted = DB::table('test_users')->first();
+        $this->assertEquals('plain@example.com', $rawDecrypted->email);
+        $this->assertEquals('Plain User', $rawDecrypted->name);
+        $this->assertEquals(0, $rawDecrypted->encrypted);
+
+        // Without-flag roundtrip
+        $this->artisan('encryptable:encryptModel', ['model' => TestUser::class, '--without-flag' => true])
+            ->assertSuccessful();
+        $this->assertEquals(Encrypter::encrypt('plain@example.com'), DB::table('test_users')->first()->email);
+
+        $this->artisan('encryptable:decryptModel', ['model' => TestUser::class, '--without-flag' => true])
+            ->assertSuccessful();
+        $this->assertEquals('plain@example.com', DB::table('test_users')->first()->email);
+    }
+
+    #[Test]
+    public function it_supports_randomized_iv_ciphers_and_blocks_sql_search_on_them(): void
+    {
+        config()->set('database-encryption.encrypt_method', 'aes-256-gcm');
+
+        $first = Encrypter::encrypt('secret value');
+        $second = Encrypter::encrypt('secret value');
+
+        $this->assertNotEquals($first, $second);
+        $this->assertEquals('secret value', Encrypter::decrypt($first));
+        $this->assertEquals('secret value', Encrypter::decrypt($second));
+        $this->assertTrue(Encrypter::isEncrypted($first));
+        $this->assertFalse(Encrypter::supportsSqlSearch());
+
+        $mysql = \Mockery::mock(Connection::class);
+        $mysql->shouldReceive('getDriverName')->andReturn('mysql');
+
+        $this->expectException(RuntimeException::class);
+        EncryptedQuery::comparisonClause('email', '=', 'test@example.com', $mysql);
     }
 }

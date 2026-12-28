@@ -6,39 +6,50 @@ use ShreeSoftech\DBEncryption\Providers\DBEncryptionServiceProvider;
 
 class TestCase extends \Orchestra\Testbench\TestCase
 {
-  public function setUp(): void
-  {
-    parent::setUp();
-    // additional setup
+    protected const TEST_APP_KEY = 'base64:2fl+Ktvkfl+Fuz4Qp/A75G2RTiWVA/ZoKZvp6fiiM10=';
 
-    $this->loadMigrationsFrom(__DIR__ . '/database/migrations');
-  }
+    protected const TEST_INDEX_KEY = 'base64:9mN3pQrS7uVwXyZ0123456789abcdefghijklmnopqrstuvwxyz=';
 
-  protected function getPackageProviders($app)
-  {
-    return [
-      DBEncryptionServiceProvider::class,
-    ];
-  }
+    protected function setUp(): void
+    {
+        parent::setUp();
 
-  protected function getEnvironmentSetUp($app)
-  {
-    // perform environment setup
-    $app['config']->set('database.default', 'mysql');
-    $app['config']->set('database.connections.mysql', [
-      'driver'   => 'mysql',
-      'host'  => '127.0.0.1',
-      'port'  => '3306',
-      'database' => 'test',
-      'username'   => 'root',
-      'password'   => ''
-    ]);
-  }
+        $this->loadMigrationsFrom(__DIR__ . '/database/migrations');
+    }
 
-  public function createUser($name = 'Jhon Doe', $email = 'jhon@doe.com'): TestUser
-  {
-    $user = TestUser::factory()->create(["name" => $name, "email" => $email, "password" => "abcdef"]);
+    protected function getPackageProviders($app): array
+    {
+        return [
+            DBEncryptionServiceProvider::class,
+        ];
+    }
 
-    return $user;
-  }
+    protected function getEnvironmentSetUp($app): void
+    {
+        $app['config']->set('app.key', self::TEST_APP_KEY);
+        $app['config']->set('database.default', 'testing');
+        $app['config']->set('database.connections.testing', [
+            'driver' => 'sqlite',
+            'database' => ':memory:',
+            'prefix' => '',
+        ]);
+
+        $app['config']->set('database-encryption.encrypt_key', self::TEST_APP_KEY);
+        $app['config']->set('database-encryption.encrypt_method', 'aes-128-ecb');
+        $app['config']->set('database-encryption.enable_encryption', true);
+        $app['config']->set('database-encryption.version', 1);
+        $app['config']->set('database-encryption.index_key', self::TEST_INDEX_KEY);
+        $app['config']->set('database-encryption.previous_keys', []);
+        $app['config']->set('database-encryption.strict_decryption', false);
+        $app['config']->set('database-encryption.case_insensitive_search', true);
+    }
+
+    public function createUser(?string $name = 'Jhon Doe', ?string $email = 'jhon@doe.com', string $password = 'abcdef'): TestUser
+    {
+        return TestUser::factory()->create([
+            'name' => $name,
+            'email' => $email,
+            'password' => $password,
+        ]);
+    }
 }
